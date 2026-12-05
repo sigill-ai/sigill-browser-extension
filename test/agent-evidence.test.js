@@ -162,6 +162,50 @@ function memoryStorage() {
     check('quota stops the run', threw && (await rec.stats()).stoppedRuns === 1);
   }
 
+  console.log('idempotent seal (common rules §6.2)');
+  {
+    const bodies = [];
+    const answers = [
+      () => { throw new TypeError('network'); },
+      () => ({ status: 503, headers: { get: () => null }, json: async () => ({}) }),
+      () => ({ status: 200, headers: { get: () => null }, json: async () => ({ result: { structuredContent: { signature: { signatures: [] }, operationId: 'op', replayed: true } } }) }),
+    ];
+    const fetch = async (_u, init) => { bodies.push(JSON.parse(init.body)); return answers[Math.min(bodies.length - 1, answers.length - 1)](); };
+    const mcp = Mcp.create({ fetch, accessToken: async () => 't' });
+    const req = { envelopeHash: 'ab'.repeat(32), contentType: E.CONTROL_CONTENT_TYPE, certificateId: 'c', objects: [], timestamp: false };
+    let kinds = [];
+    for (let i = 0; i < 2; i++) {
+      try { await mcp.seal({ ...req, idempotencyKey: 'sigill-agent:' + 'ab'.repeat(32) }); } catch (e) { kinds.push(e.name); }
+    }
+    check('an unknown outcome of a keyed seal is retryable', kinds.join() === 'RetryableError,RetryableError', kinds.join());
+    const r = await mcp.seal({ ...req, idempotencyKey: 'sigill-agent:' + 'ab'.repeat(32) });
+    check('the repeat carries the same key and arguments', bodies.every(b => JSON.stringify(b) === JSON.stringify(bodies[0]))
+      && bodies[0].params.arguments.idempotency_key === 'sigill-agent:' + 'ab'.repeat(32) && r.replayed === true);
+    bodies.length = 0;
+    let unkeyed = null;
+    try { await Mcp.create({ fetch: async () => { throw new TypeError('network'); }, accessToken: async () => 't' }).seal(req); } catch (e) { unkeyed = e.name; }
+    check('without a key an unknown outcome is not retryable', unkeyed === 'AmbiguousError', unkeyed);
+
+    // The recorder sends one key per artifact and goes on after a repeat.
+    const storage = memoryStorage();
+    const keys = [];
+    let first = true;
+    const stub = {
+      async recordingConfig() { return { certificates: [{ id: 'c0ffee00-0000-4000-8000-000000000001', source: 'platform' }] }; },
+      async seal(q) {
+        keys.push(q.idempotencyKey);
+        if (first && keys.length === 3) { first = false; throw new Mcp.RetryableError('lost', 0); }
+        return { signature: { signatures: [{ protected: Buffer.from('{"alg":"PS256"}').toString('base64url'), signature: Buffer.from(q.envelopeHash).toString('base64url') }] } };
+      },
+      async index(items) { return items.map(it => ({ key: it.key, status: 'indexed' })); },
+    };
+    const rec = Recorder.create({ storage, mcp: stub, evidence: E, now: () => new Date('2026-10-11T10:00:00.000Z'), version: '0.6.0', checkTimestamp: async () => '2026-10-11T10:00:01Z' });
+    const t = await rec.recordTurn({ platform: 'claude', conversationId: 'conv-k', messageId: 'k1', outputText: 'hi' });
+    check('a repeated seal keeps the run going', t.seq === 1 && (await rec.stats()).stoppedRuns === 0);
+    check('one key per artifact, the same key on the repeat', keys.length === 4 && keys[2] === keys[3] && new Set(keys).size === 3
+      && keys.every(k => /^sigill-agent:[0-9a-f]{64}$/.test(k)), keys.join(' '));
+  }
+
   console.log('recovery');
   {
     const storage = memoryStorage();
