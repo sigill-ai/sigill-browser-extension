@@ -41,13 +41,35 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "${{ github.event.release.tag_name }}" "dist/sigill-browser-extension-v${{ steps.meta.outputs.version }}.zip" --clobber
 
+  # Every release zip is sealed by Sigill before it goes to the Chrome Web Store: a detached CAdES seal (.p7s) with a
+  # qualified timestamp and a post-quantum signature, attached to the release. Only digests leave the runner. No seal,
+  # no upload to the store. Check a download with its .p7s at https://sigill.ai/verify.
+  seal:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # attach the .p7s to the release
+      id-token: write   # GitHub OIDC token, exchanged for a short-lived Sigill token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sigill-browser-extension-v${{ needs.build.outputs.version }}
+      - uses: sigill-ai/evidence-action@959ff41b2a95202855c7caf037d735c056882fdc # v1.2.0
+        with:
+          files: sigill-browser-extension-v*.zip
+          mode: seal
+          pqc: true
+          qualified: true
+          attach-to-release: true
+
   # Uploads the release zip to the Chrome Web Store and submits it for Google's review.
   # Keyless: GitHub's OIDC token is exchanged (Workload Identity Federation) for a short-lived
   # token of the publisher's service account, scoped to the Chrome Web Store API only.
   # Repository variables (not secrets): GCP_WIF_PROVIDER, GCP_SERVICE_ACCOUNT, CWS_PUBLISHER_ID.
   publish:
     if: github.event_name == 'release' && vars.GCP_WIF_PROVIDER != ''
-    needs: build
+    needs: [build, seal]
     runs-on: ubuntu-latest
     environment: chrome-web-store
     permissions:
